@@ -1,0 +1,21 @@
+[project]
+name = "meeting-pipeline"
+version = "0.1.0"
+description = "Fully local Mac pipeline for meeting transcription, diarization, and summarization"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.10,<3.13"
+dependencies = [
+    "whisperx>=3.1",
+    "ollama>=0.3",
+    "watchdog>=4.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "ruff>=0.5",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
