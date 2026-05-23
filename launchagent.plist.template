@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  LaunchAgent template for the meeting pipeline.
+
+  Install:
+    1. Replace every {{PLACEHOLDER}} below.
+    2. Save as ~/Library/LaunchAgents/com.meetingpipeline.plist
+    3. launchctl load -w ~/Library/LaunchAgents/com.meetingpipeline.plist
+
+  Reload after edits:
+    launchctl unload  ~/Library/LaunchAgents/com.meetingpipeline.plist
+    launchctl load -w ~/Library/LaunchAgents/com.meetingpipeline.plist
+
+  Logs land in the paths you set under StandardOutPath / StandardErrorPath.
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.meetingpipeline</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Users/{{USERNAME}}/Local/meeting-pipeline/.venv/bin/python</string>
+        <string>/Users/{{USERNAME}}/Local/meeting-pipeline/meeting_pipeline.py</string>
+        <string>--watch</string>
+        <string>/Users/{{USERNAME}}/Movies</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HF_TOKEN</key>
+        <string>{{HF_TOKEN}}</string>
+        <key>PATH</key>
+        <string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+        <key>HOME</key>
+        <string>/Users/{{USERNAME}}</string>
+    </dict>
+
+    <key>WorkingDirectory</key>
+    <string>/Users/{{USERNAME}}/Local/meeting-pipeline</string>
+
+    <key>RunAtLoad</key>
+    <true/>
+
+    <key>KeepAlive</key>
+    <true/>
+
+    <key>StandardOutPath</key>
+    <string>/Users/{{USERNAME}}/Local/meeting-pipeline/logs/pipeline.out</string>
+
+    <key>StandardErrorPath</key>
+    <string>/Users/{{USERNAME}}/Local/meeting-pipeline/logs/pipeline.err</string>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>Nice</key>
+    <integer>5</integer>
+</dict>
+</plist>

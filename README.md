@@ -1,299 +1,303 @@
-# Jarvis-home
+# meeting-pipeline
 
-A fully local voice assistant running on NVIDIA Jetson Orin Nano Super 8GB. Speak to it from any browser on your network, get spoken replies in a British accent. Vision-capable (the LLM has a vision projector loaded). Zero cloud APIs.
+A zero-cost, fully local Mac pipeline that turns any meeting recording into a speaker-labeled transcript plus a structured summary, automatically.
 
-**Stack:** Gemma 4 E2B (multimodal LLM) + whisper.cpp (STT) + Piper (TTS), glued together with a Python WebSocket server and a minimal HTML push-to-talk frontend.
+You hit record in OBS at the start of a meeting and stop at the end. The pipeline takes it from there: a few minutes later, a `transcript.md` and `summary.md` appear next to the recording.
 
-**Why this exists:** I wanted a JARVIS-style assistant that runs entirely on my own hardware, hits the LLM, vision, STT, and TTS pipeline locally, and feels responsive (~3s end-to-end on Orin Nano in MAXN_SUPER mode).
+No Zoom Pro. No Otter / Granola / Fireflies. No cloud APIs. Everything runs on your laptop.
 
-## Latency budget (measured on Orin Nano Super)
+## Why this design works without Zoom Pro
 
-| Stage | Time |
-|---|---|
-| STT (whisper.cpp base.en, CUDA) | ~300ms for 3s audio |
-| LLM first token (Gemma 4 E2B Q4_K_M) | ~500ms |
-| LLM full reply (one sentence, ~30 tokens) | ~1-2s |
-| TTS (Piper Alba) | ~500ms |
-| WebSocket round-trip | ~50ms |
-| **End-to-end click-to-speech** | **~3-4s** |
+OBS records your microphone on audio track 1 and the call's system audio (Zoom, Meet, Teams, FaceTime, phone) on audio track 2. That means **you are already separated from the diarization problem**. WhisperX only needs to figure out how many other people were on the call and which segment is which, never "is this me or someone else." That single architectural choice is what lets a free local pipeline match the output of paid services for one-on-ones and small group calls.
 
-## Hardware
-
-- NVIDIA Jetson Orin Nano Developer Kit (8GB)
-- JetPack 6.2+ with Super firmware unlock (~67 TOPS)
-- NVMe SSD strongly recommended (microSD will work but slow)
-- Any machine with a browser and mic (Mac, phone, laptop) as the client
-
-## Architecture
+## Pipeline
 
 ```
-Browser (Mac / phone / laptop)            Jetson Orin Nano
-──────────────────────────────            ────────────────
-[click-to-record button]
-        │
-        │  WebM/Opus audio
-        │  WebSocket :8765
-        ▼
-                                 ───►   server.py  (orchestrator)
-                                              │
-                                              ▼
-                                        ffmpeg: webm → 16kHz mono WAV
-                                              │
-                                              ▼
-                                        whisper.cpp  (CUDA, base.en)
-                                              │ transcript
-                                              ▼
-                                        llama.cpp /completion  :8080
-                                        (Gemma 4 E2B Q4_K_M + mmproj)
-                                              │ reply text
-                                              ▼
-                                        Piper TTS (Alba en_GB)
-                                              │ WAV bytes
-        ◄───  WebSocket (base64 WAV)  ────────┘
-[<audio> tag plays Alba's voice]
+recording.mkv (OBS, 2 audio tracks)
+    |
+    v
+ffmpeg splits -> mic.wav + system.wav (16kHz mono)
+    |
+    +-- WhisperX on mic.wav .................. all segments labeled "Me"
+    |
+    +-- WhisperX + pyannote on system.wav .... SPEAKER_00, SPEAKER_01, ...
+    |
+    v
+merged chronologically by timestamp -> transcript.md
+    |
+    v
+Ollama (qwen2.5:14b) reads transcript -> summary.md
+    |
+    v
+~/Movies/<meeting>_processed/{transcript.md, summary.md}
 ```
+
+A LaunchAgent runs the pipeline in `--watch` mode from login, so you never have to start anything manually.
+
+## Hardware and OS
+
+- macOS Ventura or later (ScreenCaptureKit is the easy system-audio path)
+- Apple Silicon recommended. M-series is what this was tuned on.
+- 16GB unified memory minimum. `qwen2.5:14b` is about 9GB resident. On 16GB you may want to drop to `qwen2.5:7b`. On 32GB+ you are fine.
+- A few minutes of patience on first run: WhisperX downloads `large-v3` (~3GB), the alignment model (~1GB), and pyannote (~100MB).
 
 ## Setup
 
-### 1. Jetson power and storage
+The setup is a one-time pass. Budget 30 minutes including model downloads.
+
+### 1. Install the OS-level tools
 
 ```bash
-# Confirm Super mode
-sudo nvpmodel -q          # should show MAXN_SUPER
-sudo jetson_clocks
-
-# Confirm JetPack 6.x+
-dpkg -l | grep nvidia-jetpack
+brew install ffmpeg uv ollama
+brew install --cask obs
 ```
 
-### 2. Swap file (Gemma 4 E2B is tight on 8GB)
-
-Default Jetson ZRAM swap is too small and competes with model RAM. Add a 16GB disk-backed swap on the NVMe:
+### 2. Pull the LLM
 
 ```bash
-sudo systemctl disable nvzramconfig
-sudo fallocate -l 16G /swapfile
-sudo chmod 600 /swapfile
-sudo mkswap /swapfile
-sudo swapon /swapfile
-echo '/swapfile none swap sw 0 0' | sudo tee -a /etc/fstab
-echo 'vm.swappiness=10' | sudo tee -a /etc/sysctl.conf
-sudo sysctl vm.swappiness=10
+ollama serve &                    # daemon, leave running
+ollama pull qwen2.5:14b           # or qwen2.5:7b if RAM-constrained
 ```
 
-### 3. Build llama.cpp with CUDA for Orin (sm_87)
+### 3. Get a HuggingFace token and accept the pyannote terms
+
+The diarization model is gated. You need a HuggingFace account and you need to accept the model license once.
+
+1. Token: <https://huggingface.co/settings/tokens> (read access is enough)
+2. Accept: <https://huggingface.co/pyannote/speaker-diarization-3.1>
+3. Accept: <https://huggingface.co/pyannote/segmentation-3.0>
+
+Then put the token in your shell config (and in the LaunchAgent plist, see step 6):
 
 ```bash
-sudo apt install -y build-essential cmake git wget ffmpeg libcurl4-openssl-dev
-
-cd ~
-git clone https://github.com/ggml-org/llama.cpp.git
-cd llama.cpp
-cmake -B build \
-    -DGGML_CUDA=ON \
-    -DCMAKE_CUDA_ARCHITECTURES="87" \
-    -DGGML_NATIVE=ON \
-    -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release -j4
+echo 'export HF_TOKEN=hf_xxx' >> ~/.zshrc
+source ~/.zshrc
 ```
 
-The `sm_87` target is critical. It's Orin's compute capability. Building generic ARM will work but be much slower.
+### 4. Configure OBS for two-track audio
 
-### 4. Download Gemma 4 E2B + vision projector
+In OBS, **Settings -> Audio**, set:
+
+- Mic/Auxiliary Audio: your microphone (built-in or USB).
+- Desktop Audio: your system audio source. On Ventura+ this is **macOS Audio Capture (Beta)** using ScreenCaptureKit. If that doesn't appear, install [BlackHole 2ch](https://existential.audio/blackhole/) and route your system audio through a Multi-Output Device.
+
+Then in **Settings -> Output -> Recording**:
+
+- Recording Format: `mkv` (the matroska container survives crashes; you can remux to mp4 later if needed)
+- Recording Path: `~/Movies`
+- Audio Track: enable **Track 1 and Track 2**
+
+Finally, in the **Audio Mixer** panel (bottom of the main OBS window), click the cog on each source -> Advanced Audio Properties:
+
+- Mic source: tracks `1` only
+- Desktop Audio: tracks `2` only
+
+That gives you a `.mkv` with mic on track 1 and call audio on track 2, which is exactly what the pipeline expects.
+
+> Single-track fallback: if you forget to enable Track 2, the pipeline still produces a usable transcript by diarizing the whole mixed file. You just lose the clean "Me" label.
+
+### 5. Install the pipeline
 
 ```bash
-mkdir -p ~/models
-cd ~/models
-
-# Main model (~3GB)
-wget -O gemma-4-E2B-it-Q4_K_M.gguf \
-    https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/gemma-4-E2B-it-Q4_K_M.gguf
-
-# Vision projector (~940MB) — required even if you only use text
-# Note: the ggml-org mirror has had 404 issues; use the unsloth one
-wget -O mmproj-F16.gguf \
-    https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF/resolve/main/mmproj-F16.gguf
+cd ~/Local/meeting-pipeline      # or wherever you've cloned the repo
+uv venv
+source .venv/bin/activate
+uv pip install -e .
 ```
 
-### 5. Build whisper.cpp with CUDA
+Smoke test:
 
 ```bash
-cd ~
-git clone https://github.com/ggml-org/whisper.cpp.git
-cd whisper.cpp
-cmake -B build \
-    -DGGML_CUDA=ON \
-    -DCMAKE_CUDA_ARCHITECTURES="87" \
-    -DGGML_NATIVE=ON \
-    -DCMAKE_BUILD_TYPE=Release
-cmake --build build --config Release -j4
-
-# Download English-only base model
-./models/download-ggml-model.sh base.en
+python meeting_pipeline.py --help
 ```
 
-Quick test:
+Quick one-shot test on a real file:
 
 ```bash
-./build/bin/whisper-cli -m models/ggml-base.en.bin -f samples/jfk.wav
+python meeting_pipeline.py ~/Movies/some_test_recording.mkv
 ```
 
-Should transcribe JFK's "ask not what your country can do for you..." in ~1 second.
+Output lands in `~/Movies/some_test_recording_processed/`.
 
-### 6. Install Piper + en_GB voice
+### 6. Install the LaunchAgent (auto-start on login)
 
 ```bash
-cd ~
-mkdir -p piper-tts && cd piper-tts
-wget https://github.com/rhasspy/piper/releases/latest/download/piper_linux_aarch64.tar.gz
-tar -xvzf piper_linux_aarch64.tar.gz
+# Make a logs directory the plist points at.
+mkdir -p ~/Local/meeting-pipeline/logs
 
-mkdir -p voices && cd voices
-# Alba — Scottish/British female (swap with any en_GB voice you prefer)
-wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/en_GB-alba-medium.onnx
-wget https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_GB/alba/medium/en_GB-alba-medium.onnx.json
+# Copy the template, then edit it.
+cp launchagent.plist.template ~/Library/LaunchAgents/com.meetingpipeline.plist
 ```
 
-Other voice options at the same HuggingFace tree: `jenny_dioco` (Irish accent, warm), `alan` (male, BBC-ish), `cori/high`, `northern_english_male`. Swap by changing one path constant in `server.py`.
+Open `~/Library/LaunchAgents/com.meetingpipeline.plist` and replace every `{{PLACEHOLDER}}`:
 
-### 7. Clone this repo and install Python deps
+- `{{USERNAME}}` -> your macOS short username (run `whoami`)
+- `{{HF_TOKEN}}` -> your HuggingFace token
+
+Load it:
 
 ```bash
-cd ~
-git clone https://github.com/itsMustafamr/Jarvis-home.git jarvis
-cd jarvis
-pip3 install --user -r requirements.txt
+launchctl load -w ~/Library/LaunchAgents/com.meetingpipeline.plist
 ```
 
-If your paths differ from the defaults (`~/whisper.cpp`, `~/piper-tts`, `~/models`), edit the path constants at the top of `server.py`.
-
-## Running
-
-You need four terminals. (Or `tmux`. Or a `systemd` service — see "What's not in v1.")
-
-**Terminal 1 — llama-server (the LLM)**
+Verify it's running:
 
 ```bash
-cd ~/llama.cpp && ./build/bin/llama-server \
-  -m ~/models/gemma-4-E2B-it-Q4_K_M.gguf \
-  --mmproj ~/models/mmproj-F16.gguf \
-  --host 0.0.0.0 --port 8080 \
-  -c 4096 -ngl 99 \
-  --image-min-tokens 70 --image-max-tokens 70 -t 4 \
-  --reasoning-budget 0
+launchctl list | grep meetingpipeline
+tail -f ~/Local/meeting-pipeline/logs/pipeline.out
 ```
 
-`--reasoning-budget 0` is essential. Without it, Gemma 4 emits internal planning monologue instead of replies.
+Drop any `.mkv` into `~/Movies` and watch the log. The pipeline waits 30 seconds after the file stops growing before it touches it, so OBS can finish flushing.
 
-**Terminal 2 — Jarvis WebSocket server**
+## Daily use
+
+1. Open OBS, click **Start Recording**.
+2. Have the meeting.
+3. Click **Stop Recording**.
+4. Walk away. The pipeline processes the file in the background.
+5. Open `~/Movies/<meeting>_processed/summary.md` when you're ready.
+
+That's the whole loop.
+
+## CLI
 
 ```bash
-cd ~/jarvis && python3 server.py
+# One-shot
+python meeting_pipeline.py recording.mkv
+
+# Watch a folder (the LaunchAgent does this)
+python meeting_pipeline.py --watch ~/Movies
+
+# Skip the LLM summary
+python meeting_pipeline.py recording.mkv --no-summary
+
+# Hint pyannote with a known speaker count (works better)
+python meeting_pipeline.py recording.mkv --num-speakers 3
+
+# Debug logs
+python meeting_pipeline.py recording.mkv --log-level DEBUG
 ```
 
-**Terminal 3 — HTTP server for the HTML frontend**
+## Output
 
+`transcript.md`:
+
+```markdown
+# Transcript: meeting_2026-05-23
+
+**Me** _[00:00:03]_
+
+Hey, thanks for jumping on. I wanted to walk through the results...
+
+**SPEAKER_00** _[00:00:42]_
+
+Right, so the verifier agent, how are you handling the compilation errors?
+
+**Me** _[00:00:51]_
+
+Good question. We have a repair loop that catches them and...
+```
+
+`summary.md`:
+
+```markdown
+## Overview
+3 to 5 sentences.
+
+## Key Decisions
+- bullet
+(or "None")
+
+## Action Items
+- [Owner]: action
+(or "None")
+
+## Open Questions / Follow-ups
+- bullet
+(or "None")
+
+## Notable Quotes
+- "quote" - Speaker
+```
+
+## Performance
+
+Measured on an M3 Max, 36GB. CPU only (CTranslate2 has no MPS backend yet, so Whisper runs `int8` on the CPU. Plenty fast.)
+
+| Recording length | Transcribe + diarize | Summary | Total wall time |
+|---|---|---|---|
+| 10 min | ~2 min | ~30s | ~2.5 min |
+| 30 min | ~6 min | ~1 min | ~7 min |
+| 60 min | ~12 min | ~2 min | ~15 min |
+| 120 min | ~25 min | ~4 min | ~30 min |
+
+First run adds ~5 minutes for model downloads.
+
+## Troubleshooting
+
+**`HF_TOKEN is not set`** -> Step 3 above. Add it to your shell config and to the LaunchAgent plist.
+
+**`Could not download pyannote/speaker-diarization-3.1`** -> You haven't accepted the model terms on HuggingFace. Visit the two URLs in step 3 while logged in.
+
+**OBS records but Track 2 is silent** -> macOS Screen Recording permission is not granted. System Settings -> Privacy & Security -> Screen Recording -> add OBS, then restart OBS.
+
+**Single-track recording even though Track 2 was enabled** -> Check Advanced Audio Properties in OBS. The Desktop Audio source needs Track 2 (and only Track 2) checked. The pipeline will still produce a transcript, just without the clean "Me" label.
+
+**Summary step fails, transcript is fine** -> The Ollama daemon isn't running, or the model isn't pulled. Run `ollama serve` in another terminal, then `ollama pull qwen2.5:14b`.
+
+**Process gets OOM-killed on a long meeting** -> Drop `WHISPER_MODEL` to `medium` or the Ollama model to `qwen2.5:7b` at the top of `meeting_pipeline.py`.
+
+**LaunchAgent isn't picking up new files** -> Check the logs at `~/Local/meeting-pipeline/logs/pipeline.err`. Common cause: the venv path in the plist doesn't match where you actually put the repo.
+
+**Reload the LaunchAgent after editing**:
 ```bash
-cd ~/jarvis && python3 -m http.server 8000
+launchctl unload  ~/Library/LaunchAgents/com.meetingpipeline.plist
+launchctl load -w ~/Library/LaunchAgents/com.meetingpipeline.plist
 ```
-
-**Terminal 4 (on your client machine) — SSH tunnel**
-
-Modern browsers block `getUserMedia` (microphone access) on non-HTTPS, non-localhost origins. SSH-forward both ports to your client so the browser sees them on `localhost`:
-
-```bash
-ssh -L 8000:localhost:8000 -L 8765:localhost:8765 flash@<jetson-ip>
-```
-
-Then open **`http://localhost:8000`** (not the Jetson's LAN IP) in your browser. Click the button, speak, click again, hear Jarvis reply.
-
-> **Tip:** if SSH says `bind: Address already in use`, you have a zombie tunnel. On your client: `lsof -ti:8000 -ti:8765 | xargs kill -9` and try again.
-
-## Design decisions and lessons learned
-
-### Why llama.cpp's `/completion` instead of `/v1/chat/completions`
-
-Gemma 4 ships with a "thinking" chat template that wraps replies in planning text. Even with `--reasoning-budget 0`, the system prompt + chat template combo causes the model to emit internal monologue ("The user is asking my name. I need to respond briefly...") as the final answer instead of the actual reply. Worse, when squeezed by tight constraints, the model occasionally switches to Chinese for its planning text. Fun bug.
-
-We bypass this by:
-
-1. Using the raw `/completion` endpoint (not OpenAI-compatible)
-2. Hand-building the prompt with four few-shot User/JARVIS examples
-3. Setting stop tokens at `\nUser:` and `\n\n` so the model can't drift past one line
-4. Capping `n_predict` at 60 tokens
-
-The result is rock-solid one-sentence replies in the JARVIS persona.
-
-### Why Piper instead of Coqui/XTTS/Bark
-
-Piper runs on CPU only, takes <500ms to synthesize a sentence on Orin Nano, and is good enough for a butler. CPU TTS frees the GPU for whisper + Gemma. Voice quality is decent (not OpenAI tier but very intelligible). The en_GB voices give it the right vibe.
-
-### Why whisper base.en instead of larger
-
-`base.en` runs at ~11x realtime on Orin Nano with CUDA. `small.en` would be slightly more accurate but ~3x slower. For short voice commands, `base.en` is more than enough — accuracy on clean speech is near-perfect.
-
-### Why not Ollama
-
-llama.cpp's native build supports Gemma 4 on Orin Nano; Ollama (as of writing) does not. llama.cpp also exposes the `/completion` endpoint which we need to bypass the chat template's thinking mode. NVIDIA's Jetson AI Lab explicitly recommends llama.cpp for E2B on Orin Nano.
-
-### Why browser frontend instead of local mic/speaker
-
-I didn't have a USB mic when I started. The browser's `getUserMedia` + WebSocket gives us a working voice interface from any device on the network with zero hardware purchases. When real USB audio shows up, swapping the audio source is a one-file change.
-
-### Memory footprint at runtime
-
-| Component | RAM |
-|---|---|
-| Gemma 4 E2B Q4_K_M | ~3 GB (CUDA) |
-| mmproj (vision) | ~1 GB (CUDA) |
-| whisper.cpp base.en | ~200 MB (CUDA) |
-| Piper Alba | ~60 MB (CPU) |
-| Python WebSocket server | ~50 MB |
-| **Total active** | **~4.5 GB of 7.4 GB** |
-
-Comfortable headroom. Swap rarely activates outside of model load.
-
-## What's not in v1
-
-These are deferred, not impossible:
-
-- **Wake word** ("Hey Jarvis") — requires a USB mic, deferred until I get one with hardware AEC
-- **Streaming TTS** — currently waits for the full LLM reply before speaking. Sentence-buffered streaming would cut perceived latency by ~1s
-- **Intent router** — currently every query hits the full LLM. A regex router could send "what time is it" to a 5ms fast path
-- **Persistent memory** — Jarvis has no recollection across conversations
-- **Local mic/speaker** — currently audio I/O happens in the browser and streams over the WebSocket. With USB audio hardware we'd skip the browser layer
-- **`systemd` service** — currently four terminals. Should be one `systemctl start jarvis` once it's stable
-- **Multi-user** — single conversation slot, no isolation
 
 ## File layout
 
 ```
-Jarvis-home/
-├── server.py          # WebSocket orchestrator (whisper → llama → piper)
-├── prompts.py         # JARVIS persona (kept for reference; live prompt is in server.py)
-├── index.html         # Browser frontend (push-to-talk)
-├── requirements.txt   # Python deps (websockets, aiohttp, numpy)
-├── .gitignore         # Excludes models, binaries, backups
-├── LICENSE            # MIT
-└── README.md          # this file
+meeting-pipeline/
+├── meeting_pipeline.py
+├── README.md
+├── CLAUDE.md
+├── pyproject.toml
+├── launchagent.plist.template
+├── LICENSE
+├── .gitignore
+└── logs/                                # written by the LaunchAgent
+    ├── pipeline.out
+    └── pipeline.err
+
+~/Library/LaunchAgents/
+└── com.meetingpipeline.plist            # generated from the template
+
+~/Movies/                                # the watched folder
+├── meeting_2026-05-23.mkv
+└── meeting_2026-05-23_processed/
+    ├── transcript.md
+    └── summary.md
 ```
 
-## Troubleshooting
+## What's not in v1
 
-**Jetson IP changed after a few hours** → DHCP. Use Tailscale (you already have it on the Jetson) or set up a static DHCP reservation in your router. The Tailscale IP (`100.x.x.x`) never changes.
+These are deferred, not impossible.
 
-**Browser shows "connecting…" forever** → SSH tunnel died. Re-run the `ssh -L` command. If it errors with "Address already in use", clean up zombies first: `lsof -ti:8000 -ti:8765 | xargs kill -9`.
+**v2: voice enrollment.** Run `python meeting_pipeline.py --enroll Adarsh path/to/sample.wav` once per known person. The pipeline embeds the sample with pyannote's speaker recognition and, on future meetings, replaces `SPEAKER_00` with `Adarsh` automatically. Enrollments live in `~/meeting-pipeline/known_speakers/` as pickled embeddings + a name map.
 
-**Jarvis replies with planning text instead of an answer** → `--reasoning-budget 0` wasn't passed to llama-server. Restart it with the full command from the "Running" section.
+**v3: Claude API summary backend.** A `--summary-backend [ollama|claude]` flag. Costs a few cents per meeting but the summaries are noticeably better, especially for long, technical calls. Worth turning on for important meetings while keeping Ollama as the default.
 
-**Jarvis replies in Chinese** → same as above. Tight constraints + thinking template + multilingual model. The `/completion` endpoint with few-shot examples (already in `server.py`) prevents this.
+## Design notes
 
-**Vision model 404s when downloading mmproj** → the `ggml-org` HuggingFace mirror is unreliable. Use the `unsloth` URL in the setup section.
+**Why WhisperX rather than mlx-whisper or whisper.cpp.** Both are faster on Apple Silicon. Neither bundles alignment + diarization in one library. WhisperX wraps faster-whisper, pyannote, and word-level alignment together, and `int8` on CPU is fast enough on M-series that the speed win isn't worth maintaining a second pipeline.
 
-## Credits
+**Why Qwen 2.5 14B rather than Llama 3.1 8B.** Qwen 2.5 follows structured-output instructions more reliably on long contexts, which is exactly the job here. The 14B's 9GB on-disk footprint is fine on any modern Mac.
 
-- llama.cpp / whisper.cpp by Georgi Gerganov and contributors
-- Gemma 4 by Google DeepMind
-- Piper TTS by Michael Hansen (rhasspy)
-- Alba voice from the Piper voices collection
-- Built with very patient pair-programming assistance from Claude
+**Why a LaunchAgent instead of a cron job or a Shortcuts trigger.** LaunchAgents are the native macOS way to run something at login that survives reboots. `cron` works but doesn't see your environment cleanly. Shortcuts is cute but adds a UI dependency we don't need.
+
+**Why merge by start timestamp instead of doing one diarization pass over the mixed audio.** Mixed audio means pyannote has to distinguish "Me" from everyone else, which is exactly the problem two-track recording solves. Merging by start timestamp is essentially free and produces a cleaner result.
+
+## License
+
+MIT. See `LICENSE`.
