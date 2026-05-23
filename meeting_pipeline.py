@@ -363,7 +363,8 @@ def wait_until_stable(path: Path, *, idle_s: int = STABILITY_WAIT_S,
 
 
 def process_file(media_path: Path, *, do_summary: bool = True,
-                 num_speakers: int | None = None) -> Path:
+                 num_speakers: int | None = None,
+                 keep_wavs: bool = False) -> Path:
     """
     Run the full pipeline on one media file. Returns the output directory.
 
@@ -432,12 +433,15 @@ def process_file(media_path: Path, *, do_summary: bool = True,
             LOG.error("is the Ollama daemon running? Try: ollama serve  and  ollama pull %s",
                       OLLAMA_MODEL)
 
-    # 5. Clean up WAVs.
-    for wav in (mic_wav, sys_wav):
-        try:
-            wav.unlink(missing_ok=True)
-        except Exception:
-            pass
+    # 5. Clean up WAVs (unless the user asked to keep them).
+    if not keep_wavs:
+        for wav in (mic_wav, sys_wav):
+            try:
+                wav.unlink(missing_ok=True)
+            except Exception:
+                pass
+    else:
+        LOG.info("keeping intermediate WAVs: %s, %s", mic_wav.name, sys_wav.name)
 
     return out_dir
 
@@ -446,7 +450,8 @@ def process_file(media_path: Path, *, do_summary: bool = True,
 # Watch mode
 # ---------------------------------------------------------------------------
 
-def watch_folder(folder: Path, *, do_summary: bool, num_speakers: int | None) -> None:
+def watch_folder(folder: Path, *, do_summary: bool, num_speakers: int | None,
+                 keep_wavs: bool = False) -> None:
     """Run forever. Process any new recording dropped into folder."""
     from watchdog.events import FileSystemEventHandler
     from watchdog.observers import Observer
@@ -468,7 +473,8 @@ def watch_folder(folder: Path, *, do_summary: bool, num_speakers: int | None) ->
         in_flight.add(path)
         try:
             wait_until_stable(path)
-            process_file(path, do_summary=do_summary, num_speakers=num_speakers)
+            process_file(path, do_summary=do_summary, num_speakers=num_speakers,
+                         keep_wavs=keep_wavs)
         except Exception as e:
             LOG.exception("failed to process %s: %s", path, e)
         finally:
@@ -514,6 +520,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Skip the Ollama summary step. Transcript only.")
     p.add_argument("--num-speakers", type=int, default=None,
                    help="Hint pyannote with the expected number of speakers on the system track.")
+    p.add_argument("--keep-wavs", action="store_true",
+                   help="Keep the intermediate _mic.wav and _system.wav files for inspection.")
     p.add_argument("--log-level", default="INFO",
                    choices=["DEBUG", "INFO", "WARNING", "ERROR"])
     return p
@@ -539,11 +547,13 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.watch:
         watch_folder(Path(args.watch).expanduser(),
-                     do_summary=do_summary, num_speakers=args.num_speakers)
+                     do_summary=do_summary, num_speakers=args.num_speakers,
+                     keep_wavs=args.keep_wavs)
         return 0
 
     process_file(Path(args.path).expanduser(),
-                 do_summary=do_summary, num_speakers=args.num_speakers)
+                 do_summary=do_summary, num_speakers=args.num_speakers,
+                 keep_wavs=args.keep_wavs)
     return 0
 
 
